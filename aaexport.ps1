@@ -13,8 +13,25 @@ param(
     [switch]$IncrementalUpdate,
     [switch]$ChildCount,
     [int]$HistoryLimit = 1000,
-    [int]$ThrottleLimit = 8
+    [int]$ThrottleLimit = 8,
+    [string]$DateFrom,
+    [string]$DateTo
 )
+
+$hasDateWindow = $PSBoundParameters.ContainsKey('DateFrom') -or $PSBoundParameters.ContainsKey('DateTo')
+if ($hasDateWindow) {
+    $windowStart = [datetime]::MinValue
+    $windowEnd = [datetime]::Today
+    foreach ($name in 'DateFrom', 'DateTo') {
+        if (-not $PSBoundParameters.ContainsKey($name)) { continue }
+        $day = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($PSBoundParameters[$name], 'yyyy-MM-dd', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$day)) {
+            throw "-$name must be a valid calendar date in yyyy-MM-dd format."
+        }
+        if ($name -eq 'DateFrom') { $windowStart = $day } else { $windowEnd = $day }
+    }
+    if ($windowStart -gt $windowEnd) { throw "-DateFrom must not be later than -DateTo." }
+}
 
 # --- Personal Access Token resolution ---
 # Falls back to the ADO_PAT environment variable so the token never has to be
@@ -40,7 +57,7 @@ $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$(
 $headers = @{Authorization=("Basic {0}" -f $base64AuthInfo)}
 
 function Invoke-AdoRest {
-    param([string]$Url, $Headers)
+    param([string]$Url, $Headers, [switch]$AllowNotFound)
     $maxRetries = 5
     $retryCount = 0
     $completed = $false
@@ -49,10 +66,105 @@ function Invoke-AdoRest {
             return Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ContentType "application/json" -ErrorAction Stop
         } catch {
             $statusCode = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            if ($AllowNotFound -and $statusCode -eq 404) { return $null }
             if ($retryCount -ge $maxRetries) { Write-Error "API Call Failed ($statusCode): $($_.Exception.Message) | URL: $Url"; exit 1 }
             $wait = [Math]::Pow(2, $retryCount)
             Start-Sleep -Seconds $wait
             $retryCount++
+        }
+    }
+}
+
+function Get-LocalDay {
+    param($Timestamp)
+    if ($Timestamp -is [datetime]) { return $Timestamp.ToLocalTime().Date }
+    if ($Timestamp -is [datetimeoffset]) { return $Timestamp.LocalDateTime.Date }
+    return [datetimeoffset]::Parse($Timestamp, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).LocalDateTime.Date
+}
+
+function Test-ActiveWindowState {
+    param($Id, [string]$Type, [string]$State, [hashtable]$Categories)
+
+    if (-not $Categories.ContainsKey($Type)) {
+        $Categories[$Type] = @{}
+        if ($Type) {
+            $typeUrl = "$baseUrl/_apis/wit/workitemtypes/$([Uri]::EscapeDataString($Type))/states?api-version=$apiVersion"
+            $states = Invoke-AdoRest -Url $typeUrl -Headers $headers -AllowNotFound
+            foreach ($entry in $states.value) { $Categories[$Type][$entry.name] = $entry.category }
+        }
+    }
+    $category = $Categories[$Type][$State]
+    if (-not $category) {
+        Write-Warning "Including work item $Id because state '$State' has no known category for '$Type'."
+        return $true
+    }
+    return $category -notin 'Completed', 'Removed'
+}
+
+function Test-ItemInDateWindow {
+    param($Item, [datetime]$StartDay, [datetime]$EndDay, [hashtable]$Categories)
+
+    $created = Get-LocalDay $Item.fields.'System.CreatedDate'
+    if ($created -gt $EndDay) { return $false }
+    if ($created -ge $StartDay) { return $true }
+
+    $type = $Item.fields.'System.WorkItemType'
+    $state = $Item.fields.'System.State'
+    $changed = Get-LocalDay $Item.fields.'System.ChangedDate'
+    if ($changed -le $EndDay) {
+        $active = Test-ActiveWindowState $Item.id $type $state $Categories
+        if ($active -or $changed -lt $StartDay) { return $active }
+    }
+
+    # Undo later transitions: an item reopened after EndDay was not necessarily
+    # active inside the window. An actual state or board move inside it qualifies.
+    $updates = Invoke-AdoRest -Url "$baseUrl/_apis/wit/workitems/$($Item.id)/updates?api-version=$apiVersion" -Headers $headers
+    foreach ($update in ($updates.value | Sort-Object rev -Descending)) {
+        $fields = $update.fields
+        if (-not $fields.'System.ChangedDate'.newValue) { continue }
+        $day = Get-LocalDay $fields.'System.ChangedDate'.newValue
+        if ($day -lt $StartDay) { break }
+        $stateDelta = $fields.'System.State'
+        $typeDelta = $fields.'System.WorkItemType'
+        if ($day -le $EndDay) {
+            $column = $fields.$colFieldRef
+            if (-not $column) { $column = $fields.'System.BoardColumn' }
+            $done = $fields.$doneFieldRef
+            if (-not $done) { $done = $fields.'System.BoardColumnDone' }
+            foreach ($delta in $stateDelta, $column, $done) {
+                if ($delta -and $delta.oldValue -ne $delta.newValue) { return $true }
+            }
+            if ($typeDelta -and (Test-ActiveWindowState $Item.id $type $state $Categories)) { return $true }
+        }
+        if ($stateDelta) { $state = $stateDelta.oldValue }
+        if ($typeDelta) { $type = $typeDelta.oldValue }
+    }
+    return Test-ActiveWindowState $Item.id $type $state $Categories
+}
+
+function Select-DateWindowItems {
+    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit)
+
+    $categories = @{}
+    $selected = 0
+    for ($i = 0; $i -lt $Candidates.Count -and $selected -lt $Limit; $i += 200) {
+        $last = [Math]::Min($i + 199, $Candidates.Count - 1)
+        $batch = @($Candidates[$i..$last])
+        $ids = $batch.id -join ','
+        $url = "$baseUrl/_apis/wit/workitems?ids=$ids&fields=System.Id,System.WorkItemType,System.State,System.CreatedDate,System.ChangedDate&api-version=$apiVersion"
+        $details = Invoke-AdoRest -Url $url -Headers $headers
+        $byId = @{}
+        foreach ($wi in $details.value) { $byId[[string]$wi.id] = $wi }
+
+        # Only WIQL promises ChangedDate order; the batch response need not match it.
+        foreach ($candidate in $batch) {
+            $wi = $byId[[string]$candidate.id]
+            if (-not $wi) { throw "Work item $($candidate.id) was missing from the date-filter metadata response." }
+            if (Test-ItemInDateWindow $wi $StartDay $EndDay $categories) {
+                $candidate
+                $selected++
+                if ($selected -eq $Limit) { break }
+            }
         }
     }
 }
@@ -539,7 +651,13 @@ if ($targetAreas.Count -gt 0) { $areaClauses = $targetAreas | ForEach-Object { "
 
 $wiql = "SELECT [System.Id], [System.ChangedDate] FROM WorkItems WHERE [System.TeamProject] = '$Project' $typeWhere $areaWhere ORDER BY [System.ChangedDate] DESC"
 $queryResponse = Invoke-RestMethod -Uri "$baseUrl/_apis/wit/wiql?api-version=$apiVersion" -Method Post -Headers $headers -Body (@{ query = $wiql } | ConvertTo-Json) -ContentType "application/json"
-$rawWorkItems = $queryResponse.workItems | Select-Object -First $HistoryLimit
+if ($hasDateWindow) {
+    $rawWorkItems = @(Select-DateWindowItems -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit)
+    $allIds = @($rawWorkItems | Select-Object -ExpandProperty id)
+} else {
+    $rawWorkItems = $queryResponse.workItems | Select-Object -First $HistoryLimit
+    $allIds = @($rawWorkItems.id)
+}
 
 # --- 5. Determine Delta ---
 $itemsToProcess = [System.Collections.Generic.List[Object]]::new()
@@ -552,7 +670,6 @@ $cachedRowsToKeep = [System.Collections.Generic.List[Object]]::new()
 # System.AreaPath left behind by a moved classification node.
 $areaIdLookup = @{}
 $batchedItems = [System.Collections.Generic.List[Object]]::new()
-$allIds = @($rawWorkItems.id)
 $start = 0
 while ($start -lt $allIds.Count) {
     $count = [Math]::Min(200, $allIds.Count - $start)
@@ -712,6 +829,19 @@ if ($Format -eq 'json') {
 } elseif ($Format -eq 'csv' -or $Format -eq 'excel') {
     $excelSuccess = $false
 
+    function Export-FlowCsv {
+        param($Path, [switch]$UseCulture)
+        $csvOptions = @{ NoTypeInformation = $true }
+        if ($UseCulture) { $csvOptions.UseCulture = $true }
+        if ($hasDateWindow -and $allData.Count -eq 0) {
+            # Export-Csv needs an object to discover column names.
+            [pscustomobject]@{} | Select-Object $finalHeaders | ConvertTo-Csv @csvOptions |
+                Select-Object -First 1 | Set-Content -LiteralPath $Path -Encoding UTF8
+        } else {
+            $allData | Select-Object $finalHeaders | Export-Csv -Path $Path -Encoding UTF8 @csvOptions
+        }
+    }
+
     if ($Format -eq 'excel') {
         $absOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output) -replace '/', '\'
         $outDir = Split-Path $absOutput
@@ -719,7 +849,7 @@ if ($Format -eq 'json') {
         if (Test-Path $absOutput) { Remove-Item $absOutput -Force }
 
         $tempCsv = Join-Path $outDir ("~temp_" + [System.Guid]::NewGuid().ToString().Substring(0,8) + ".csv")
-        $allData | Select-Object $finalHeaders | Export-Csv -Path $tempCsv -NoTypeInformation -Encoding UTF8 -UseCulture
+        Export-FlowCsv -Path $tempCsv -UseCulture
 
         try {
             Write-Host "Invoking Excel COM Object for native .xlsx conversion..." -ForegroundColor Gray
@@ -754,7 +884,7 @@ if ($Format -eq 'json') {
             Write-Warning "Falling back to standard CSV format."
             $Output = $Output -replace '\.xlsx$', '.csv'
         }
-        $allData | Select-Object $finalHeaders | Export-Csv -Path $Output -NoTypeInformation -Encoding UTF8
+        Export-FlowCsv -Path $Output
     }
 }
 
