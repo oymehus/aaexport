@@ -268,6 +268,21 @@ try {
     if ($matrix.Count -ne 3 -or $matrix[1][0] -ne '16' -or $matrix[2][0] -ne '4' -or @($calls -match 'fields=.*CreatedDate').Count -ne 2) {
         throw "Expected the newest eligible items from the second metadata batch. IDs=$(@($matrix | Select-Object -Skip 1 | ForEach-Object { $_[0] }) -join ',') MetadataCalls=$(@($calls | Where-Object { $_ -match 'fields=.*CreatedDate' }).Count)"
     }
+
+    $strictJson = [Windows.Data.Json.JsonValue, Windows.Data.Json, ContentType = WindowsRuntime]
+    $controlTitle = "Tab`there`nLine`r$([char]1) `"quoted`" \ end"
+    Add-Item 17 $before 'Active' @(Edit '2024-04-01' @{'System.Title' = $controlTitle})
+    Run-Export @{}
+    $raw = Get-Content -LiteralPath $settings.Output -Raw -Encoding UTF8
+    $null = $strictJson::Parse($raw)
+    if (-not $raw.Contains('"Tab\there\nLine\r\u0001 \"quoted\" \\ end"')) { throw 'Control characters in a title were not escaped.' }
+    $row = (ConvertFrom-Json $raw) | Where-Object { $_[0] -eq '17' }
+    if ($row[2] -ne $controlTitle) { throw 'Escaped title did not round-trip.' }
+
+    # A file written by an older version contains the raw tab; the next run must repair it.
+    Set-Content -LiteralPath $settings.Output -Value $raw.Replace('Tab\there', "Tab`there") -Encoding UTF8 -NoNewline
+    Run-Export @{IncrementalUpdate = $true}
+    $null = $strictJson::Parse((Get-Content -LiteralPath $settings.Output -Raw -Encoding UTF8))
     'Date-window export checks passed.'
 } finally {
     $global:StateCategoryVariant = $false

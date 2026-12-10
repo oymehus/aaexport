@@ -1044,7 +1044,18 @@ if ($Format -eq 'json') {
     function Format-JsonStr { 
         param($s) 
         if ($s -is [DateTime]) { return '"' + $s.ToString("yyyy-MM-dd") + '"' }
-        return '"' + $s.ToString().Replace('\', '\\').Replace('"', '\"') + '"' 
+        $text = $s.ToString().Replace('\', '\\').Replace('"', '\"')
+        # JSON forbids raw control characters, e.g. a tab pasted into a work item title.
+        if ($text -match '[\x00-\x1F]') {
+            $text = [regex]::Replace($text, '[\x00-\x1F]', {
+                param($m)
+                switch ([int][char]$m.Value) {
+                    8 { '\b' } 9 { '\t' } 10 { '\n' } 12 { '\f' } 13 { '\r' }
+                    default { '\u{0:x4}' -f [int][char]$m.Value }
+                }
+            })
+        }
+        return '"' + $text + '"'
     }
 
     $headerStr = "[" + (($finalHeaders | ForEach-Object { Format-JsonStr $_ }) -join ",") + "]"
