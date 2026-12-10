@@ -47,6 +47,8 @@ if ($Format -eq 'excel' -and $Output -match '\.(json|csv)$') { $Output = $Output
 elseif ($Format -eq 'csv' -and $Output -match '\.(json|xlsx)$') { $Output = $Output -replace '\.(json|xlsx)$', '.csv' }
 elseif ($Format -eq 'json' -and $Output -match '\.(csv|xlsx)$') { $Output = $Output -replace '\.(csv|xlsx)$', '.json' }
 
+$checkpointEnabled = $IncrementalUpdate -and $hasDateWindow -and $Format -in @('json', 'csv')
+
 # --- 0. Constants & Helpers ---
 $apiVersion = "7.0"
 $encodedProject = [Uri]::EscapeDataString($Project)
@@ -99,6 +101,139 @@ function Test-ActiveWindowState {
         return $true
     }
     return $category -notin 'Completed', 'Removed'
+}
+
+function Get-ServerChangedDateKey {
+    param([string]$ChangedDate)
+    return [datetimeoffset]::Parse($ChangedDate, [cultureinfo]::InvariantCulture).ToUniversalTime().ToString('o', [cultureinfo]::InvariantCulture)
+}
+
+function Get-JsonHash {
+    param($Value)
+    $json = ConvertTo-Json -InputObject $Value -Depth 20 -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function ConvertTo-CanonicalStateCategories {
+    param([hashtable]$Categories)
+    $canonical = [ordered]@{}
+    foreach ($type in @($Categories.Keys | Sort-Object)) {
+        $states = [ordered]@{}
+        foreach ($state in @($Categories[$type].Keys | Sort-Object)) {
+            $states[$state] = [string]$Categories[$type][$state]
+        }
+        $canonical[$type] = $states
+    }
+    return $canonical
+}
+
+function ConvertFrom-CheckpointStateCategories {
+    param($Categories)
+    $result = @{}
+    if ($null -eq $Categories) { return $result }
+    foreach ($typeProperty in $Categories.PSObject.Properties) {
+        $states = @{}
+        foreach ($stateProperty in $typeProperty.Value.PSObject.Properties) {
+            $states[$stateProperty.Name] = [string]$stateProperty.Value
+        }
+        $result[$typeProperty.Name] = $states
+    }
+    return $result
+}
+
+function Read-DateWindowCheckpoint {
+    param([string]$Path, [string]$Fingerprint)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $document = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($document.version -ne 1 -or $document.fingerprint -ne $Fingerprint) {
+            Write-Warning "Date-window checkpoint settings or version changed; rechecking eligibility."
+            return $null
+        }
+        $items = @{}
+        if ($document.items) {
+            foreach ($property in $document.items.PSObject.Properties) {
+                $items[$property.Name] = @{
+                    ChangedDate = [string]$property.Value.changedDate
+                    Eligible = [bool]$property.Value.eligible
+                }
+            }
+        }
+        return @{
+            Version = 1
+            Fingerprint = $Fingerprint
+            Items = $items
+            StateCategories = ConvertFrom-CheckpointStateCategories $document.stateCategories
+        }
+    } catch {
+        Write-Warning "Could not read the date-window checkpoint; rechecking eligibility. Error: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Write-DateWindowCheckpoint {
+    param([string]$Path, $Checkpoint)
+
+    $items = [ordered]@{}
+    foreach ($id in @($Checkpoint.Items.Keys | Sort-Object)) {
+        $items[$id] = [ordered]@{
+            changedDate = $Checkpoint.Items[$id].ChangedDate
+            eligible = [bool]$Checkpoint.Items[$id].Eligible
+        }
+    }
+    $document = [ordered]@{
+        version = 1
+        fingerprint = $Checkpoint.Fingerprint
+        stateCategories = ConvertTo-CanonicalStateCategories $Checkpoint.StateCategories
+        items = $items
+    }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $tempPath = "$fullPath.$([guid]::NewGuid().ToString('N')).tmp"
+    $backupPath = "$fullPath.$([guid]::NewGuid().ToString('N')).bak"
+    try {
+        ConvertTo-Json -InputObject $document -Depth 20 | Set-Content -LiteralPath $tempPath -Encoding UTF8 -ErrorAction Stop
+        if (Test-Path -LiteralPath $fullPath) {
+            [IO.File]::Replace($tempPath, $fullPath, $backupPath)
+            if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force }
+        } else {
+            [IO.File]::Move($tempPath, $fullPath)
+        }
+    } catch {
+        Write-Warning "Export succeeded, but the date-window checkpoint could not be saved. The next incremental run will recheck eligibility. Error: $($_.Exception.Message)"
+    } finally {
+        foreach ($temporaryFile in $tempPath, $backupPath) {
+            if (Test-Path -LiteralPath $temporaryFile) {
+                Remove-Item -LiteralPath $temporaryFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function Test-CheckpointStateCategories {
+    param($Checkpoint, [hashtable]$CurrentCategories)
+
+    if ($null -eq $Checkpoint) { return $true }
+    foreach ($type in $Checkpoint.StateCategories.Keys) {
+        if (-not $CurrentCategories.ContainsKey($type)) {
+            $CurrentCategories[$type] = @{}
+            if ($type) {
+                $typeUrl = "$baseUrl/_apis/wit/workitemtypes/$([Uri]::EscapeDataString($type))/states?api-version=$apiVersion"
+                $states = Invoke-AdoRest -Url $typeUrl -Headers $headers -AllowNotFound
+                foreach ($entry in $states.value) { $CurrentCategories[$type][$entry.name] = $entry.category }
+            }
+        }
+        $currentMap = @{ $type = $CurrentCategories[$type] }
+        $savedMap = @{ $type = $Checkpoint.StateCategories[$type] }
+        if ((Get-JsonHash (ConvertTo-CanonicalStateCategories $currentMap)) -ne (Get-JsonHash (ConvertTo-CanonicalStateCategories $savedMap))) {
+            Write-Warning "State categories changed for work item type '$type'; rechecking date-window eligibility."
+            return $false
+        }
+    }
+    return $true
 }
 
 function Test-ItemInDateWindow {
@@ -165,6 +300,69 @@ function Select-DateWindowItems {
                 $selected++
                 if ($selected -eq $Limit) { break }
             }
+        }
+    }
+}
+
+function Select-DateWindowItemsWithCheckpoint {
+    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit, $Checkpoint, [string]$Fingerprint)
+
+    $candidateList = @($Candidates | Where-Object { $null -ne $_ -and $null -ne $_.id })
+    $currentIds = @{}
+    foreach ($candidate in $candidateList) { $currentIds[[string]$candidate.id] = $true }
+
+    $categories = @{}
+    if (-not (Test-CheckpointStateCategories $Checkpoint $categories)) { $Checkpoint = $null }
+
+    $selectedItems = [Collections.Generic.List[object]]::new()
+    $metadataById = @{}
+    $checkpointItems = @{}
+    if ($Checkpoint) {
+        foreach ($id in $Checkpoint.Items.Keys) {
+            if ($currentIds.ContainsKey([string]$id)) { $checkpointItems[[string]$id] = $Checkpoint.Items[$id] }
+        }
+    }
+    $selected = 0
+
+    for ($i = 0; $i -lt $candidateList.Count -and $selected -lt $Limit; $i += 200) {
+        $last = [Math]::Min($i + 199, $candidateList.Count - 1)
+        $batch = @($candidateList[$i..$last])
+        $ids = $batch.id -join ','
+        $fields = 'System.Id,System.WorkItemType,System.State,System.CreatedDate,System.ChangedDate,System.AreaId,System.AreaPath'
+        $url = "$baseUrl/_apis/wit/workitems?ids=$ids&fields=$fields&api-version=$apiVersion"
+        $details = Invoke-AdoRest -Url $url -Headers $headers
+        $byId = @{}
+        foreach ($wi in $details.value) { $byId[[string]$wi.id] = $wi }
+
+        foreach ($candidate in $batch) {
+            $id = [string]$candidate.id
+            $wi = $byId[$id]
+            if (-not $wi) { throw "Work item $id was missing from the date-filter metadata response." }
+            $changedDate = Get-ServerChangedDateKey ([string]$wi.fields.'System.ChangedDate')
+            $previous = if ($Checkpoint -and $Checkpoint.Items.ContainsKey($id)) { $Checkpoint.Items[$id] } else { $null }
+            if ($previous -and $previous.ChangedDate -eq $changedDate) {
+                $eligible = $previous.Eligible
+            } else {
+                $eligible = Test-ItemInDateWindow $wi $StartDay $EndDay $categories
+            }
+            $checkpointItems[$id] = @{ ChangedDate = $changedDate; Eligible = [bool]$eligible }
+            if ($eligible) {
+                $selectedItems.Add($candidate)
+                $metadataById[$id] = $wi
+                $selected++
+                if ($selected -eq $Limit) { break }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Items = $selectedItems.ToArray()
+        MetadataById = $metadataById
+        Checkpoint = @{
+            Version = 1
+            Fingerprint = $Fingerprint
+            Items = $checkpointItems
+            StateCategories = $categories
         }
     }
 }
@@ -650,9 +848,37 @@ else {
 if ($targetAreas.Count -gt 0) { $areaClauses = $targetAreas | ForEach-Object { "[System.AreaPath] UNDER '$_'" }; $areaWhere = "AND ( " + ($areaClauses -join " OR ") + " )" }
 
 $wiql = "SELECT [System.Id], [System.ChangedDate] FROM WorkItems WHERE [System.TeamProject] = '$Project' $typeWhere $areaWhere ORDER BY [System.ChangedDate] DESC"
+$dateWindowCheckpoint = $null
+$dateWindowMetadataLookup = $null
+if ($checkpointEnabled) {
+    $scopeFingerprint = [ordered]@{
+        Organization = $Org
+        Project = $Project
+        Team = $Team
+        Board = $Board
+        WorkItemTypes = @($cleanTypes | Sort-Object)
+        WorkItemTypeClause = $typeWhere
+        AreaPaths = @($targetAreas | Sort-Object)
+        DateFrom = $windowStart.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+        DateTo = $windowEnd.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+        TimeZone = [TimeZoneInfo]::Local.Id
+        ColumnField = $colFieldRef
+        DoneField = $doneFieldRef
+        BoardColumns = @($boardColumns)
+    }
+    $dateWindowFingerprint = Get-JsonHash $scopeFingerprint
+    $dateWindowCheckpoint = Read-DateWindowCheckpoint -Path "$Output.checkpoint.json" -Fingerprint $dateWindowFingerprint
+}
 $queryResponse = Invoke-RestMethod -Uri "$baseUrl/_apis/wit/wiql?api-version=$apiVersion" -Method Post -Headers $headers -Body (@{ query = $wiql } | ConvertTo-Json) -ContentType "application/json"
 if ($hasDateWindow) {
-    $rawWorkItems = @(Select-DateWindowItems -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit)
+    if ($checkpointEnabled) {
+        $selection = Select-DateWindowItemsWithCheckpoint -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit -Checkpoint $dateWindowCheckpoint -Fingerprint $dateWindowFingerprint
+        $rawWorkItems = @($selection.Items)
+        $dateWindowCheckpoint = $selection.Checkpoint
+        $dateWindowMetadataLookup = $selection.MetadataById
+    } else {
+        $rawWorkItems = @(Select-DateWindowItems -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit)
+    }
     $allIds = @($rawWorkItems | Select-Object -ExpandProperty id)
 } else {
     $rawWorkItems = $queryResponse.workItems | Select-Object -First $HistoryLimit
@@ -670,19 +896,30 @@ $cachedRowsToKeep = [System.Collections.Generic.List[Object]]::new()
 # System.AreaPath left behind by a moved classification node.
 $areaIdLookup = @{}
 $batchedItems = [System.Collections.Generic.List[Object]]::new()
-$start = 0
-while ($start -lt $allIds.Count) {
-    $count = [Math]::Min(200, $allIds.Count - $start)
-    $batchIds = $allIds[$start..($start + $count - 1)]
-    $start += $count
+if ($dateWindowMetadataLookup) {
+    foreach ($item in $rawWorkItems) {
+        $wi = $dateWindowMetadataLookup[[string]$item.id]
+        if ($wi) {
+            $batchedItems.Add($wi)
+            $areaId = [string]$wi.fields."System.AreaId"
+            if ($areaId) { $areaIdLookup[[string]$wi.id] = $areaId }
+        }
+    }
+} else {
+    $start = 0
+    while ($start -lt $allIds.Count) {
+        $count = [Math]::Min(200, $allIds.Count - $start)
+        $batchIds = $allIds[$start..($start + $count - 1)]
+        $start += $count
 
-    $batchUrl = "$baseUrl/_apis/wit/workitems?ids=$($batchIds -join ',')&fields=System.Id,System.ChangedDate,System.AreaId,System.AreaPath&api-version=$apiVersion"
-    $batchResponse = Invoke-AdoRest -Url $batchUrl -Headers $headers
+        $batchUrl = "$baseUrl/_apis/wit/workitems?ids=$($batchIds -join ',')&fields=System.Id,System.ChangedDate,System.AreaId,System.AreaPath&api-version=$apiVersion"
+        $batchResponse = Invoke-AdoRest -Url $batchUrl -Headers $headers
 
-    foreach ($wi in $batchResponse.value) {
-        $batchedItems.Add($wi)
-        $areaId = [string]$wi.fields."System.AreaId"
-        if ($areaId) { $areaIdLookup[[string]$wi.id] = $areaId }
+        foreach ($wi in $batchResponse.value) {
+            $batchedItems.Add($wi)
+            $areaId = [string]$wi.fields."System.AreaId"
+            if ($areaId) { $areaIdLookup[[string]$wi.id] = $areaId }
+        }
     }
 }
 
@@ -807,7 +1044,18 @@ if ($Format -eq 'json') {
     function Format-JsonStr { 
         param($s) 
         if ($s -is [DateTime]) { return '"' + $s.ToString("yyyy-MM-dd") + '"' }
-        return '"' + $s.ToString().Replace('\', '\\').Replace('"', '\"') + '"' 
+        $text = $s.ToString().Replace('\', '\\').Replace('"', '\"')
+        # JSON forbids raw control characters, e.g. a tab pasted into a work item title.
+        if ($text -match '[\x00-\x1F]') {
+            $text = [regex]::Replace($text, '[\x00-\x1F]', {
+                param($m)
+                switch ([int][char]$m.Value) {
+                    8 { '\b' } 9 { '\t' } 10 { '\n' } 12 { '\f' } 13 { '\r' }
+                    default { '\u{0:x4}' -f [int][char]$m.Value }
+                }
+            })
+        }
+        return '"' + $text + '"'
     }
 
     $headerStr = "[" + (($finalHeaders | ForEach-Object { Format-JsonStr $_ }) -join ",") + "]"
@@ -824,7 +1072,11 @@ if ($Format -eq 'json') {
     }
 
     $finalJson = "[" + [Environment]::NewLine + ($jsonRows -join "," + [Environment]::NewLine) + [Environment]::NewLine + "]"
-    $finalJson | Set-Content -Path $Output -Encoding UTF8
+    if ($checkpointEnabled) {
+        $finalJson | Set-Content -Path $Output -Encoding UTF8 -ErrorAction Stop
+    } else {
+        $finalJson | Set-Content -Path $Output -Encoding UTF8
+    }
 
 } elseif ($Format -eq 'csv' -or $Format -eq 'excel') {
     $excelSuccess = $false
@@ -833,10 +1085,11 @@ if ($Format -eq 'json') {
         param($Path, [switch]$UseCulture)
         $csvOptions = @{ NoTypeInformation = $true }
         if ($UseCulture) { $csvOptions.UseCulture = $true }
+        if ($checkpointEnabled) { $csvOptions.ErrorAction = 'Stop' }
         if ($hasDateWindow -and $allData.Count -eq 0) {
             # Export-Csv needs an object to discover column names.
             [pscustomobject]@{} | Select-Object $finalHeaders | ConvertTo-Csv @csvOptions |
-                Select-Object -First 1 | Set-Content -LiteralPath $Path -Encoding UTF8
+                Select-Object -First 1 | Set-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
         } else {
             $allData | Select-Object $finalHeaders | Export-Csv -Path $Path -Encoding UTF8 @csvOptions
         }
@@ -889,3 +1142,6 @@ if ($Format -eq 'json') {
 }
 
 Write-Host "Export complete! File saved to: $Output" -ForegroundColor Green
+if ($checkpointEnabled -and $dateWindowCheckpoint) {
+    Write-DateWindowCheckpoint -Path "$Output.checkpoint.json" -Checkpoint $dateWindowCheckpoint
+}
