@@ -84,17 +84,22 @@ function Get-LocalDay {
     return [datetimeoffset]::Parse($Timestamp, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).LocalDateTime.Date
 }
 
+function Add-TypeStateCategories {
+    param([string]$Type, [hashtable]$Categories)
+
+    if ($Categories.ContainsKey($Type)) { return }
+    $Categories[$Type] = @{}
+    if ($Type) {
+        $typeUrl = "$baseUrl/_apis/wit/workitemtypes/$([Uri]::EscapeDataString($Type))/states?api-version=$apiVersion"
+        $states = Invoke-AdoRest -Url $typeUrl -Headers $headers -AllowNotFound
+        foreach ($entry in $states.value) { $Categories[$Type][$entry.name] = $entry.category }
+    }
+}
+
 function Test-ActiveWindowState {
     param($Id, [string]$Type, [string]$State, [hashtable]$Categories)
 
-    if (-not $Categories.ContainsKey($Type)) {
-        $Categories[$Type] = @{}
-        if ($Type) {
-            $typeUrl = "$baseUrl/_apis/wit/workitemtypes/$([Uri]::EscapeDataString($Type))/states?api-version=$apiVersion"
-            $states = Invoke-AdoRest -Url $typeUrl -Headers $headers -AllowNotFound
-            foreach ($entry in $states.value) { $Categories[$Type][$entry.name] = $entry.category }
-        }
-    }
+    Add-TypeStateCategories $Type $Categories
     $category = $Categories[$Type][$State]
     if (-not $category) {
         Write-Warning "Including work item $Id because state '$State' has no known category for '$Type'."
@@ -144,28 +149,52 @@ function ConvertFrom-CheckpointStateCategories {
     return $result
 }
 
+function ConvertFrom-CheckpointDay {
+    param($Value, [switch]$Optional)
+    if ($Optional -and [string]::IsNullOrEmpty([string]$Value)) { return [datetime]::MinValue }
+    if ($Value -is [datetime]) { return $Value.Date }
+    return [datetime]::ParseExact([string]$Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+}
+
+function Format-DateWindow {
+    param([datetime]$StartDay, [datetime]$EndDay)
+    $start = if ($StartDay -eq [datetime]::MinValue) { '' } else { $StartDay.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) }
+    return "$start..$($EndDay.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture))"
+}
+
 function Read-DateWindowCheckpoint {
     param([string]$Path, [string]$Fingerprint)
 
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
     try {
         $document = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($document.version -ne 1 -or $document.fingerprint -ne $Fingerprint) {
+        if ($document.version -ne 2 -or $document.fingerprint -ne $Fingerprint) {
             Write-Warning "Date-window checkpoint settings or version changed; rechecking eligibility."
             return $null
         }
         $items = @{}
         if ($document.items) {
             foreach ($property in $document.items.PSObject.Properties) {
+                # PowerShell 7 parses ISO timestamps into DateTime; restore the stored key.
+                $storedChangedDate = $property.Value.changedDate
+                if ($storedChangedDate -is [datetime]) {
+                    $storedChangedDate = ([datetimeoffset]$storedChangedDate).ToUniversalTime().ToString('o', [cultureinfo]::InvariantCulture)
+                }
                 $items[$property.Name] = @{
-                    ChangedDate = [string]$property.Value.changedDate
+                    ChangedDate = [string]$storedChangedDate
                     Eligible = [bool]$property.Value.eligible
                 }
             }
         }
+        $savedAt = $document.savedAt
+        if ($savedAt -is [datetime]) { $savedAt = [datetimeoffset]$savedAt }
+        else { $savedAt = [datetimeoffset]::Parse([string]$savedAt, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal) }
         return @{
-            Version = 1
+            Version = 2
             Fingerprint = $Fingerprint
+            WindowStart = ConvertFrom-CheckpointDay $document.window.from -Optional
+            WindowEnd = ConvertFrom-CheckpointDay $document.window.to
+            SavedAt = $savedAt
             Items = $items
             StateCategories = ConvertFrom-CheckpointStateCategories $document.stateCategories
         }
@@ -185,9 +214,13 @@ function Write-DateWindowCheckpoint {
             eligible = [bool]$Checkpoint.Items[$id].Eligible
         }
     }
+    $windowFrom = $null
+    if ($Checkpoint.WindowStart -ne [datetime]::MinValue) { $windowFrom = $Checkpoint.WindowStart.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) }
     $document = [ordered]@{
-        version = 1
+        version = 2
         fingerprint = $Checkpoint.Fingerprint
+        window = [ordered]@{ from = $windowFrom; to = $Checkpoint.WindowEnd.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) }
+        savedAt = [datetimeoffset]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture)
         stateCategories = ConvertTo-CanonicalStateCategories $Checkpoint.StateCategories
         items = $items
     }
@@ -218,14 +251,7 @@ function Test-CheckpointStateCategories {
 
     if ($null -eq $Checkpoint) { return $true }
     foreach ($type in $Checkpoint.StateCategories.Keys) {
-        if (-not $CurrentCategories.ContainsKey($type)) {
-            $CurrentCategories[$type] = @{}
-            if ($type) {
-                $typeUrl = "$baseUrl/_apis/wit/workitemtypes/$([Uri]::EscapeDataString($type))/states?api-version=$apiVersion"
-                $states = Invoke-AdoRest -Url $typeUrl -Headers $headers -AllowNotFound
-                foreach ($entry in $states.value) { $CurrentCategories[$type][$entry.name] = $entry.category }
-            }
-        }
+        Add-TypeStateCategories $type $CurrentCategories
         $currentMap = @{ $type = $CurrentCategories[$type] }
         $savedMap = @{ $type = $Checkpoint.StateCategories[$type] }
         if ((Get-JsonHash (ConvertTo-CanonicalStateCategories $currentMap)) -ne (Get-JsonHash (ConvertTo-CanonicalStateCategories $savedMap))) {
@@ -236,8 +262,33 @@ function Test-CheckpointStateCategories {
     return $true
 }
 
+function Get-CheckpointReuse {
+    param($Checkpoint, [datetime]$StartDay, [datetime]$EndDay)
+
+    $reuse = @{ SameWindow = $false; Included = $false; Excluded = $false }
+    if ($null -eq $Checkpoint) { return $reuse }
+    $oldStart = $Checkpoint.WindowStart
+    $oldEnd = $Checkpoint.WindowEnd
+    $reuse.SameWindow = $StartDay -eq $oldStart -and $EndDay -eq $oldEnd
+    if ($reuse.SameWindow) { $reuse.Included = $true; $reuse.Excluded = $true; return $reuse }
+
+    # An included item keeps its in-window evidence when the window only grows.
+    $reuse.Included = $StartDay -le $oldStart -and $EndDay -ge $oldEnd
+    # An excluded item had no qualifying change up to the save, and any later
+    # change advances its Changed Date. The margin allows for clock skew.
+    $savedWithinOldWindow = (Get-LocalDay $Checkpoint.SavedAt.AddMinutes(5)) -le $oldEnd
+    $reuse.Excluded = $StartDay -ge $oldStart -and ($EndDay -le $oldEnd -or $savedWithinOldWindow)
+
+    $change = "Date window changed from $(Format-DateWindow $oldStart $oldEnd) to $(Format-DateWindow $StartDay $EndDay)"
+    if ($reuse.Included -and $reuse.Excluded) { Write-Host "${change}; reusing saved eligibility decisions." -ForegroundColor DarkGray }
+    elseif ($reuse.Included) { Write-Host "${change}; reusing saved decisions for included items and rechecking excluded ones." -ForegroundColor DarkGray }
+    elseif ($reuse.Excluded) { Write-Host "${change}; reusing saved decisions for excluded items and rechecking included ones." -ForegroundColor DarkGray }
+    else { Write-Warning "${change}; rechecking eligibility." }
+    return $reuse
+}
+
 function Test-ItemInDateWindow {
-    param($Item, [datetime]$StartDay, [datetime]$EndDay, [hashtable]$Categories)
+    param($Item, [datetime]$StartDay, [datetime]$EndDay, [hashtable]$Categories, [hashtable]$HistoryCache)
 
     $created = Get-LocalDay $Item.fields.'System.CreatedDate'
     if ($created -gt $EndDay) { return $false }
@@ -254,6 +305,7 @@ function Test-ItemInDateWindow {
     # Undo later transitions: an item reopened after EndDay was not necessarily
     # active inside the window. An actual state or board move inside it qualifies.
     $updates = Invoke-AdoRest -Url "$baseUrl/_apis/wit/workitems/$($Item.id)/updates?api-version=$apiVersion" -Headers $headers
+    if ($null -ne $HistoryCache) { $HistoryCache[[string]$Item.id] = $updates }
     foreach ($update in ($updates.value | Sort-Object rev -Descending)) {
         $fields = $update.fields
         if (-not $fields.'System.ChangedDate'.newValue) { continue }
@@ -277,10 +329,38 @@ function Test-ItemInDateWindow {
     return Test-ActiveWindowState $Item.id $type $state $Categories
 }
 
-function Select-DateWindowItems {
-    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit)
+function ConvertTo-WiqlString {
+    param([string]$Value)
+    return "'" + $Value.Replace("'", "''") + "'"
+}
 
-    $categories = @{}
+function Get-DateWindowPrefilter {
+    param([string[]]$Types, [datetime]$StartDay, [hashtable]$Categories)
+
+    # Very old dates would filter nothing and may fall outside the server's date range.
+    if ($StartDay.Year -lt 1900) { return '' }
+    $filteredTypes = @()
+    $typeClauses = @()
+    foreach ($type in @($Types | Where-Object { $_ } | Sort-Object -Unique)) {
+        Add-TypeStateCategories $type $Categories
+        $terminalStates = @($Categories[$type].Keys | Where-Object { $Categories[$type][$_] -in 'Completed', 'Removed' } | Sort-Object)
+        if ($terminalStates.Count -eq 0) { continue }
+        $filteredTypes += ConvertTo-WiqlString $type
+        $stateList = @($terminalStates | ForEach-Object { ConvertTo-WiqlString $_ }) -join ', '
+        $typeClauses += "([System.WorkItemType] = $(ConvertTo-WiqlString $type) AND [System.State] NOT IN ($stateList))"
+    }
+    if ($filteredTypes.Count -eq 0) { return '' }
+
+    # Items closed now and last changed before DateFrom are excluded without
+    # reading history, so the server can skip them. The two-day margin covers
+    # the difference between the Azure DevOps profile time zone and this computer's.
+    $cutoff = $StartDay.AddDays(-2).ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    return "AND ( [System.ChangedDate] >= '$cutoff' OR [System.WorkItemType] NOT IN ($($filteredTypes -join ', ')) OR $($typeClauses -join ' OR ') )"
+}
+
+function Select-DateWindowItems {
+    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit, [hashtable]$Categories, [hashtable]$HistoryCache)
+
     $selected = 0
     for ($i = 0; $i -lt $Candidates.Count -and $selected -lt $Limit; $i += 200) {
         $last = [Math]::Min($i + 199, $Candidates.Count - 1)
@@ -295,29 +375,32 @@ function Select-DateWindowItems {
         foreach ($candidate in $batch) {
             $wi = $byId[[string]$candidate.id]
             if (-not $wi) { throw "Work item $($candidate.id) was missing from the date-filter metadata response." }
-            if (Test-ItemInDateWindow $wi $StartDay $EndDay $categories) {
+            if (Test-ItemInDateWindow $wi $StartDay $EndDay $Categories $HistoryCache) {
                 $candidate
                 $selected++
                 if ($selected -eq $Limit) { break }
+            } elseif ($null -ne $HistoryCache) {
+                $HistoryCache.Remove([string]$candidate.id)
             }
         }
     }
 }
 
 function Select-DateWindowItemsWithCheckpoint {
-    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit, $Checkpoint, [string]$Fingerprint)
+    param($Candidates, [datetime]$StartDay, [datetime]$EndDay, [ValidateRange(0, 2147483647)][int]$Limit, $Checkpoint, [string]$Fingerprint, [hashtable]$Categories, [hashtable]$HistoryCache, [hashtable]$ReusableRowKeys = @{})
 
     $candidateList = @($Candidates | Where-Object { $null -ne $_ -and $null -ne $_.id })
     $currentIds = @{}
     foreach ($candidate in $candidateList) { $currentIds[[string]$candidate.id] = $true }
 
-    $categories = @{}
-    if (-not (Test-CheckpointStateCategories $Checkpoint $categories)) { $Checkpoint = $null }
+    if (-not (Test-CheckpointStateCategories $Checkpoint $Categories)) { $Checkpoint = $null }
+    $reuse = Get-CheckpointReuse $Checkpoint $StartDay $EndDay
 
     $selectedItems = [Collections.Generic.List[object]]::new()
     $metadataById = @{}
     $checkpointItems = @{}
-    if ($Checkpoint) {
+    # Unevaluated decisions stay valid only for the window they were made for.
+    if ($Checkpoint -and $reuse.SameWindow) {
         foreach ($id in $Checkpoint.Items.Keys) {
             if ($currentIds.ContainsKey([string]$id)) { $checkpointItems[[string]$id] = $Checkpoint.Items[$id] }
         }
@@ -340,10 +423,16 @@ function Select-DateWindowItemsWithCheckpoint {
             if (-not $wi) { throw "Work item $id was missing from the date-filter metadata response." }
             $changedDate = Get-ServerChangedDateKey ([string]$wi.fields.'System.ChangedDate')
             $previous = if ($Checkpoint -and $Checkpoint.Items.ContainsKey($id)) { $Checkpoint.Items[$id] } else { $null }
+            $eligible = $null
             if ($previous -and $previous.ChangedDate -eq $changedDate) {
-                $eligible = $previous.Eligible
-            } else {
-                $eligible = Test-ItemInDateWindow $wi $StartDay $EndDay $categories
+                if (($previous.Eligible -and $reuse.Included) -or (-not $previous.Eligible -and $reuse.Excluded)) { $eligible = $previous.Eligible }
+            }
+            if ($null -eq $eligible) {
+                $eligible = Test-ItemInDateWindow $wi $StartDay $EndDay $Categories $HistoryCache
+            }
+            # Keep history only for rows that will be rebuilt.
+            if ($null -ne $HistoryCache -and (-not $eligible -or $ReusableRowKeys[$id] -eq $changedDate)) {
+                $HistoryCache.Remove($id)
             }
             $checkpointItems[$id] = @{ ChangedDate = $changedDate; Eligible = [bool]$eligible }
             if ($eligible) {
@@ -359,10 +448,12 @@ function Select-DateWindowItemsWithCheckpoint {
         Items = $selectedItems.ToArray()
         MetadataById = $metadataById
         Checkpoint = @{
-            Version = 1
+            Version = 2
             Fingerprint = $Fingerprint
+            WindowStart = $StartDay
+            WindowEnd = $EndDay
             Items = $checkpointItems
-            StateCategories = $categories
+            StateCategories = $Categories
         }
     }
 }
@@ -575,7 +666,8 @@ function Get-FlowMetricsRow {
         $AreaPathMap,
         $AreaId,
         $IncludeChildCount,
-        $Headers
+        $Headers,
+        $PrefetchedUpdates
     )
 
     # 1. Fetch Current State
@@ -637,7 +729,15 @@ function Get-FlowMetricsRow {
     foreach ($col in $BoardColumns) { $rowMap[$col] = $null }
 
     # 3. History Replay (With WEF Field Detection)
-    $updates = Invoke-AdoRest -Url "$BaseUrl/_apis/wit/workitems/$($Id)/updates?api-version=$ApiVersion" -Headers $Headers
+    # Reuse history read by the date filter only if it already ends at the current revision.
+    $updates = $null
+    if ($PrefetchedUpdates -and $null -ne $wiDetail.rev) {
+        $latestRev = ($PrefetchedUpdates.value | Measure-Object -Property rev -Maximum).Maximum
+        if ($latestRev -eq $wiDetail.rev) { $updates = $PrefetchedUpdates }
+    }
+    if (-not $updates) {
+        $updates = Invoke-AdoRest -Url "$BaseUrl/_apis/wit/workitems/$($Id)/updates?api-version=$ApiVersion" -Headers $Headers
+    }
     
     $currentColName = $null
     $currentIsDone = $false
@@ -847,10 +947,19 @@ else {
 }
 if ($targetAreas.Count -gt 0) { $areaClauses = $targetAreas | ForEach-Object { "[System.AreaPath] UNDER '$_'" }; $areaWhere = "AND ( " + ($areaClauses -join " OR ") + " )" }
 
-$wiql = "SELECT [System.Id], [System.ChangedDate] FROM WorkItems WHERE [System.TeamProject] = '$Project' $typeWhere $areaWhere ORDER BY [System.ChangedDate] DESC"
+$stateCategories = @{}
+$dateWindowHistory = @{}
+$wiqlFilters = "$typeWhere $areaWhere"
+if ($hasDateWindow -and $PSBoundParameters.ContainsKey('DateFrom')) {
+    $prefilterTypes = if ($cleanTypes.Count -gt 0) { @($cleanTypes) } else { @($backlogLevel.workItemTypes | ForEach-Object { $_.name }) }
+    $prefilterWhere = Get-DateWindowPrefilter -Types $prefilterTypes -StartDay $windowStart -Categories $stateCategories
+    if ($prefilterWhere) { $wiqlFilters += " $prefilterWhere" }
+}
+$wiql = "SELECT [System.Id], [System.ChangedDate] FROM WorkItems WHERE [System.TeamProject] = '$Project' $wiqlFilters ORDER BY [System.ChangedDate] DESC"
 $dateWindowCheckpoint = $null
 $dateWindowMetadataLookup = $null
 if ($checkpointEnabled) {
+    # The window itself is stored in the checkpoint so a moving window can reuse decisions.
     $scopeFingerprint = [ordered]@{
         Organization = $Org
         Project = $Project
@@ -859,8 +968,6 @@ if ($checkpointEnabled) {
         WorkItemTypes = @($cleanTypes | Sort-Object)
         WorkItemTypeClause = $typeWhere
         AreaPaths = @($targetAreas | Sort-Object)
-        DateFrom = $windowStart.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
-        DateTo = $windowEnd.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
         TimeZone = [TimeZoneInfo]::Local.Id
         ColumnField = $colFieldRef
         DoneField = $doneFieldRef
@@ -872,12 +979,21 @@ if ($checkpointEnabled) {
 $queryResponse = Invoke-RestMethod -Uri "$baseUrl/_apis/wit/wiql?api-version=$apiVersion" -Method Post -Headers $headers -Body (@{ query = $wiql } | ConvertTo-Json) -ContentType "application/json"
 if ($hasDateWindow) {
     if ($checkpointEnabled) {
-        $selection = Select-DateWindowItemsWithCheckpoint -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit -Checkpoint $dateWindowCheckpoint -Fingerprint $dateWindowFingerprint
+        $reusableRowKeys = @{}
+        if ($cache) {
+            foreach ($cachedId in $cache.Keys) {
+                $cachedDate = [string]$cache[$cachedId].ChangedDate
+                if ($cachedDate -match 'T') {
+                    try { $reusableRowKeys[[string]$cachedId] = Get-ServerChangedDateKey $cachedDate } catch {}
+                }
+            }
+        }
+        $selection = Select-DateWindowItemsWithCheckpoint -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit -Checkpoint $dateWindowCheckpoint -Fingerprint $dateWindowFingerprint -Categories $stateCategories -HistoryCache $dateWindowHistory -ReusableRowKeys $reusableRowKeys
         $rawWorkItems = @($selection.Items)
         $dateWindowCheckpoint = $selection.Checkpoint
         $dateWindowMetadataLookup = $selection.MetadataById
     } else {
-        $rawWorkItems = @(Select-DateWindowItems -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit)
+        $rawWorkItems = @(Select-DateWindowItems -Candidates $queryResponse.workItems -StartDay $windowStart -EndDay $windowEnd -Limit $HistoryLimit -Categories $stateCategories -HistoryCache $dateWindowHistory)
     }
     $allIds = @($rawWorkItems | Select-Object -ExpandProperty id)
 } else {
@@ -999,7 +1115,8 @@ if ($itemsToProcess.Count -gt 0) {
                 -AreaPathMap $using:areaPathMap `
                 -AreaId ($using:areaIdLookup)[[string]$_.id] `
                 -IncludeChildCount $using:ChildCount `
-                -Headers $using:headers
+                -Headers $using:headers `
+                -PrefetchedUpdates ($using:dateWindowHistory)[[string]$_.id]
             return [PSCustomObject]$row
         } -ThrottleLimit $ThrottleLimit
 
@@ -1024,7 +1141,8 @@ if ($itemsToProcess.Count -gt 0) {
                 -AreaPathMap $areaPathMap `
                 -AreaId $areaIdLookup[[string]$item.id] `
                 -IncludeChildCount $ChildCount `
-                -Headers $headers
+                -Headers $headers `
+                -PrefetchedUpdates $dateWindowHistory[[string]$item.id]
 
             $processedResults.Add([PSCustomObject]$row)
             Write-Progress -Activity "Processing Work Items" -Status "ID: $($item.id) ($current/$total)" -PercentComplete (($current / $total) * 100)

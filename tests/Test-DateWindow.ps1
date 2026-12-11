@@ -8,6 +8,8 @@ $items = @{}
 $histories = @{}
 $calls = [Collections.Generic.List[string]]::new()
 $global:StateCategoryVariant = $false
+$global:BumpDetailRev = $false
+$global:LastWiql = ''
 
 function Stamp($LocalTime) {
     ([datetime]::Parse($LocalTime, [cultureinfo]::InvariantCulture)).ToUniversalTime().ToString('o')
@@ -30,7 +32,7 @@ function Add-Item($Id, $Created, $State, $Changes = @()) {
         }
         [pscustomobject]@{ rev = 1 + $history.IndexOf($change); fields = $delta }
     })
-    $items[$Id] = [pscustomobject]@{ id = $Id; fields = $fields }
+    $items[$Id] = [pscustomobject]@{ id = $Id; rev = $history.Count; fields = $fields }
 }
 
 $before = '2023-12-01'
@@ -51,6 +53,22 @@ Add-Item 11 $before 'Retired state' @(Edit '2024-02-06' @{'System.State' = 'Reje
 Add-Item 12 $before 'Shipped' @(Edit '2024-01-12' @{'WEF.Done' = $true})
 Add-Item 13 $before 'Rejected' @(Edit '2024-01-11' @{'System.BoardColumn' = 'Done'})
 
+# Applies the date-window pre-filter the way Azure DevOps evaluates the WIQL clause.
+function Select-ServerCandidates([string]$Query) {
+    $all = @($items.Values)
+    if ($Query -notmatch "\[System\.ChangedDate\] >= '(\d{4}-\d{2}-\d{2})'") { return $all }
+    $cutoff = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    $closed = @{}
+    foreach ($match in [regex]::Matches($Query, "\(\[System\.WorkItemType\] = '([^']+)' AND \[System\.State\] NOT IN \(([^)]*)\)\)")) {
+        $closed[$match.Groups[1].Value] = @([regex]::Matches($match.Groups[2].Value, "'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+    }
+    return @($all | Where-Object {
+        $type = $_.fields.'System.WorkItemType'
+        [datetime]::Parse($_.fields.'System.ChangedDate', [cultureinfo]::InvariantCulture).ToUniversalTime() -ge $cutoff -or
+            -not $closed.ContainsKey($type) -or $_.fields.'System.State' -notin $closed[$type]
+    })
+}
+
 function Invoke-RestMethod($Uri, $Method, $Headers, $ContentType, $Body, $ErrorAction) {
     $calls.Add([string]$Uri)
     switch -Regex ($Uri) {
@@ -59,7 +77,11 @@ function Invoke-RestMethod($Uri, $Method, $Headers, $ContentType, $Body, $ErrorA
         }})} }
         '/columns\?' { return @{value = @(@{name = 'Ready'; isSplit = $true}, @{name = 'Done'})} }
         '/classificationnodes/' { return @{id = 1; name = 'Project'} }
-        '/wiql\?' { return @{workItems = @($items.Values | Sort-Object { $_.fields.'System.ChangedDate' } -Descending | Select-Object id)} }
+        '/work/backlogs\?' { return @{value = @(@{name = 'Stories'; categoryReferenceName = 'Microsoft.RequirementCategory'; workItemTypes = @(@{name = 'User Story'})})} }
+        '/wiql\?' {
+            $global:LastWiql = ($Body | ConvertFrom-Json).query
+            return @{workItems = @(Select-ServerCandidates $global:LastWiql | Sort-Object { $_.fields.'System.ChangedDate' } -Descending | Select-Object id)}
+        }
         '/workitems\?ids=([\d,]+)&fields=' {
             $ids = $Matches[1] -split ','
             [array]::Reverse($ids)
@@ -77,7 +99,11 @@ function Invoke-RestMethod($Uri, $Method, $Headers, $ContentType, $Body, $ErrorA
             throw $ex
         }
         '/workitems/(\d+)/updates\?' { return @{value = $histories[[int]$Matches[1]]} }
-        '/workitems/(\d+)\?' { return $items[[int]$Matches[1]] }
+        '/workitems/(\d+)\?' {
+            $item = $items[[int]$Matches[1]]
+            if ($global:BumpDetailRev) { $item = [pscustomobject]@{ id = $item.id; rev = $item.rev + 1; fields = $item.fields } }
+            return $item
+        }
         default { throw "Unexpected fixture request: $Uri" }
     }
 }
@@ -100,6 +126,12 @@ function Assert-Ids([int[]]$Expected) {
         throw "Expected IDs [$Expected]; got [$actual]."
     }
 }
+# IDs from a run without a checkpoint, which reused decisions must match.
+function Get-FreshIds($Options) {
+    $settings.Output = Join-Path $folder 'fresh.csv'
+    try { Run-Export $Options } finally { $settings.Output = $out }
+    return @((Import-Csv (Join-Path $folder 'fresh.csv')) | ForEach-Object { [int]$_.ID } | Sort-Object)
+}
 
 try {
     foreach ($incremental in $false, $true) {
@@ -107,6 +139,9 @@ try {
         Run-Export $noDates
         Assert-Ids (1..13)
         if ($warnings -or ($calls -match '/states\?|fields=.*CreatedDate')) { throw 'Date filter ran without dates.' }
+        if ($global:LastWiql -ne "SELECT [System.Id], [System.ChangedDate] FROM WorkItems WHERE [System.TeamProject] = 'Project' AND [System.WorkItemType] IN ('User Story') AND ( [System.AreaPath] UNDER 'Project' ) ORDER BY [System.ChangedDate] DESC") {
+            throw "No-date exports must keep the original query: $($global:LastWiql)"
+        }
         if (Test-Path -LiteralPath "$out.checkpoint.json") { throw 'No-date exports must not create a checkpoint.' }
         if ($incremental -and ($calls -match '/updates\?')) { throw 'Unchanged no-date cache rows were reprocessed.' }
         if ($BaselineScript) {
@@ -125,10 +160,17 @@ try {
         throw 'Pre-filter or incremental row reuse did not short-circuit.'
     }
     if (@($calls -match '/states\?').Count -ne 1) { throw 'State mappings were not reused.' }
+    $expectedPrefilter = "AND ( [System.ChangedDate] >= '2023-12-30' OR [System.WorkItemType] NOT IN ('User Story') OR ([System.WorkItemType] = 'User Story' AND [System.State] NOT IN ('Rejected', 'Shipped')) )"
+    if (-not $global:LastWiql.Contains($expectedPrefilter) -or ($calls -match 'ids=([\d,]*,)?10(,|&)')) {
+        throw "The query should skip items closed and unchanged since before DateFrom: $($global:LastWiql)"
+    }
     if (-not (Test-Path -LiteralPath "$out.checkpoint.json")) { throw 'Date-filtered incremental run did not create its checkpoint.' }
     $checkpoint = Get-Content -LiteralPath "$out.checkpoint.json" -Raw | ConvertFrom-Json
-    if ($checkpoint.version -ne 1 -or $checkpoint.fingerprint -notmatch '^[0-9a-f]{64}$' -or @($checkpoint.items.PSObject.Properties).Count -lt 9) {
+    if ($checkpoint.version -ne 2 -or $checkpoint.fingerprint -notmatch '^[0-9a-f]{64}$' -or @($checkpoint.items.PSObject.Properties).Count -lt 9) {
         throw 'Checkpoint is missing its version, fingerprint, or evaluated eligibility records.'
+    }
+    if ($checkpoint.window.from -ne '2024-01-01' -or $checkpoint.window.to -ne '2024-01-31' -or -not $checkpoint.savedAt) {
+        throw 'Checkpoint is missing its date window or save time.'
     }
     if ((Get-Content -LiteralPath "$out.checkpoint.json" -Raw) -match 'fixture') { throw 'Checkpoint unexpectedly contains the PAT.' }
 
@@ -138,18 +180,76 @@ try {
         throw "Unchanged incremental run did not reuse cached eligibility and rows: $warnings"
     }
 
+    # A shorter window rechecks included items but keeps excluded ones excluded.
     $changedWindow = @{} + $january
     $changedWindow.DateTo = '2024-01-30'
     $changedWindow.IncrementalUpdate = $true
     Run-Export $changedWindow
     Assert-Ids @(3,5,7,8,9,11,12,13)
-    if (-not ($warnings -like '*settings or version changed*') -or -not ($calls -match '/updates\?')) {
-        throw 'Changing the date window should invalidate eligibility and recompute history.'
+    if (($warnings -like '*settings or version changed*') -or -not ($calls -match '/workitems/4/updates\?') -or ($calls -match '/workitems/(2|6)/updates\?')) {
+        throw "A shorter window should recheck included items and reuse excluded decisions. Warnings=[$warnings]"
     }
 
+    # The previous run ended after its window, so a longer window rechecks excluded items.
     Run-Export ($january + @{IncrementalUpdate = $true})
     Assert-Ids @(3,4,5,7,8,9,11,12,13)
-    if (-not ($warnings -like '*settings or version changed*')) { throw 'Restoring the original window should invalidate the changed-window checkpoint.' }
+    if ($warnings -or -not ($calls -match '/workitems/4/updates\?') -or ($calls -match '/workitems/(3|5|7|11|12|13)/updates\?')) {
+        throw "A longer window should reuse included decisions and recheck excluded ones. Warnings=[$warnings]"
+    }
+
+    # Decisions skipped by -HistoryLimit under a new window must not be carried into it:
+    # item 4 was excluded under the shorter window and is not reached here.
+    Run-Export $changedWindow
+    Run-Export ($january + @{HistoryLimit = 1; IncrementalUpdate = $true})
+    Run-Export ($january + @{IncrementalUpdate = $true})
+    Assert-Ids @(3,4,5,7,8,9,11,12,13)
+
+    # Daily runs without -DateTo move the window end forward; nothing needs rechecking.
+    $openEnded = @{DateFrom = '2024-01-01'; DateTo = '2099-12-30'}
+    $expected = Get-FreshIds $openEnded
+    Run-Export ($openEnded + @{IncrementalUpdate = $true})
+    Assert-Ids $expected
+    $nextDay = @{DateFrom = '2024-01-01'; DateTo = '2099-12-31'}
+    $expected = Get-FreshIds $nextDay
+    Run-Export ($nextDay + @{IncrementalUpdate = $true})
+    Assert-Ids $expected
+    if ($warnings -or ($calls -match '/updates\?') -or ($calls -match '/workitems/\d+\?')) {
+        throw "Moving the window end forward should reuse every saved decision and row. Warnings=[$warnings]"
+    }
+
+    # A run that finished after its window ended cannot vouch for excluded items.
+    $document = Get-Content -LiteralPath "$out.checkpoint.json" -Raw | ConvertFrom-Json
+    $document.savedAt = '2100-01-01T12:00:00.0000000Z'
+    $document | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath "$out.checkpoint.json" -Encoding UTF8
+    $later = @{DateFrom = '2024-01-01'; DateTo = '2100-01-02'}
+    $expected = Get-FreshIds $later
+    Run-Export ($later + @{IncrementalUpdate = $true})
+    Assert-Ids $expected
+    if (-not ($calls -match '/workitems/6/updates\?') -or ($calls -match '/workitems/(3|4|5|7|11|12|13)/updates\?')) {
+        throw 'A checkpoint saved after its window ended should recheck only excluded items.'
+    }
+
+    # Rolling windows: a later start rechecks included items, an earlier one rechecks excluded items.
+    $rolled = @{DateFrom = '2024-01-16'; DateTo = '2100-01-02'}
+    $expected = Get-FreshIds $rolled
+    Run-Export ($rolled + @{IncrementalUpdate = $true})
+    Assert-Ids $expected
+    if (-not ($calls -match '/workitems/3/updates\?') -or ($calls -match '/workitems/6/updates\?')) {
+        throw 'A later start should recheck included items and reuse excluded decisions.'
+    }
+    $expected = Get-FreshIds $later
+    Run-Export ($later + @{IncrementalUpdate = $true})
+    Assert-Ids $expected
+    if (-not ($calls -match '/workitems/6/updates\?') -or ($calls -match '/workitems/(3|4|11)/updates\?')) {
+        throw 'An earlier start should recheck excluded items and reuse included decisions.'
+    }
+
+    Set-Content -LiteralPath "$out.checkpoint.json" -Value '{"version":1,"fingerprint":"0","items":{}}' -Encoding UTF8
+    Run-Export ($january + @{IncrementalUpdate = $true})
+    Assert-Ids @(3,4,5,7,8,9,11,12,13)
+    if (-not ($warnings -like '*settings or version changed*') -or -not ($calls -match '/updates\?')) {
+        throw 'A checkpoint from an older version should be rebuilt.'
+    }
 
     $global:StateCategoryVariant = $true
     Run-Export ($january + @{IncrementalUpdate = $true})
@@ -168,17 +268,35 @@ try {
     Run-Export ($january + @{IncrementalUpdate = $true})
     Assert-Ids @(3,4,5,7,8,9,11,12,13)
     $changedItemHistoryCalls = @($calls | Where-Object { $_ -match '/workitems/3/updates\?' })
-    if ($changedItemHistoryCalls.Count -ne 2 -or @($calls | Where-Object { $_ -match '/workitems/(4|5|7|11|12|13)/updates\?' }).Count -ne 0) {
-        throw 'A changed candidate should be re-evaluated and re-exported without refreshing other histories.'
+    if ($changedItemHistoryCalls.Count -ne 1 -or @($calls | Where-Object { $_ -match '/workitems/(4|5|7|11|12|13)/updates\?' }).Count -ne 0) {
+        throw 'A changed candidate should be re-evaluated and re-exported with one history read, without refreshing other histories.'
     }
     $filteredRows = Import-Csv $out | ConvertTo-Csv -NoTypeInformation
 
     Run-Export $january
     Assert-Ids @(3,4,5,7,8,9,11,12,13)
     if (Compare-Object $filteredRows (Import-Csv $out | ConvertTo-Csv -NoTypeInformation)) { throw 'Full and incremental rows differ.' }
+    if (@($calls | Where-Object { $_ -match '/workitems/3/updates\?' }).Count -ne 1) {
+        throw 'A full date-filtered export should reuse the eligibility history when building rows.'
+    }
     $row = Import-Csv $out | Where-Object ID -eq 3
     if ($row.State -ne 'Shipped' -or $row.Ready -notlike '2023-12-*' -or $row.Done -notlike '2024-02-*') {
         throw 'Date filtering clipped the exported flow or changed current state.'
+    }
+
+    # History from the date check is reused only when it ends at the item's current revision.
+    $global:BumpDetailRev = $true
+    Run-Export $january
+    $global:BumpDetailRev = $false
+    if (@($calls | Where-Object { $_ -match '/workitems/3/updates\?' }).Count -ne 2) {
+        throw 'History that does not reach the current revision must be fetched again.'
+    }
+
+    $settings.Remove('WorkItemTypes')
+    try { Run-Export $january } finally { $settings.WorkItemTypes = 'User Story' }
+    Assert-Ids @(3,4,5,7,8,9,11,12,13)
+    if (-not $global:LastWiql.Contains("IN GROUP 'Microsoft.RequirementCategory'") -or -not $global:LastWiql.Contains("[System.WorkItemType] NOT IN ('User Story')")) {
+        throw "The pre-filter should use the backlog's work item types: $($global:LastWiql)"
     }
 
     Run-Export ($january + @{HistoryLimit = 2; IncrementalUpdate = $true})
@@ -227,6 +345,7 @@ try {
 
     Run-Export @{DateTo = '2023-12-31'}
     Assert-Ids @(2,4,5,6,7,9,10,12,13)
+    if ($global:LastWiql -match 'ChangedDate\] >=') { throw 'Without -DateFrom there is no lower bound to pre-filter on.' }
     Run-Export @{DateTo = '2000-01-01'; IncrementalUpdate = $true}
     Assert-Ids @()
     if ((Get-Content $out).Count -ne 1 -or (Get-Content $out) -notmatch '"ID"') { throw 'Expected a header-only CSV.' }
@@ -286,7 +405,8 @@ try {
     'Date-window export checks passed.'
 } finally {
     $global:StateCategoryVariant = $false
-    foreach ($name in 'export.csv', 'baseline.csv', 'export.json', 'export.csv.checkpoint.json', 'export.json.checkpoint.json') {
+    $global:BumpDetailRev = $false
+    foreach ($name in 'export.csv', 'baseline.csv', 'fresh.csv', 'export.json', 'export.csv.checkpoint.json', 'export.json.checkpoint.json') {
         $file = Join-Path $folder $name
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Recurse -Force }
     }
